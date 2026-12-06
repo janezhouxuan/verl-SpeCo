@@ -40,6 +40,7 @@ from verl_speco.producer.hidden_states_store import (
     HiddenStatesStore,
     build_hidden_states_store,
 )
+from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 from verl_speco.trainer.feature_store import DraftFeatureSample, DraftReplaySample
 
 logger = logging.getLogger(__name__)
@@ -433,7 +434,7 @@ def feature_from_vllm_payload(
         )
 
     algorithm = str(feature_config.algorithm).strip().upper()
-    if algorithm not in {"EAGLE3", "DFLASH", "DFLASH2", "DSPARK", "DSV4_DSPARK"}:
+    if algorithm not in {"EAGLE3", "DFLASH", "DFLASH2", "DSPINE", "DSPARK", "DSV4_DSPARK"}:
         raise ValueError(f"Unsupported vLLM feature algorithm {algorithm!r}")
     configured_vllm_ids = (
         feature_config.vllm_aux_hidden_state_layer_ids
@@ -499,6 +500,12 @@ def feature_from_vllm_payload(
     required_layers = len(vllm_aux_layer_ids) + (
         1 if include_final and not final_reused_from_aux else 0
     )
+    # The connector returns unnamed layers. An extra one could be mistaken
+    # for the final residual and silently change DSpine's teacher distribution.
+    if algorithm == "DSPINE" and hidden.size(1) != required_layers:
+        raise HiddenStateAlignmentError(
+            f"DSpine capture returned {hidden.size(1)} layers, expected {required_layers}"
+        )
     if int(hidden.size(1)) < required_layers:
         raise HiddenStateAlignmentError(
             "vLLM hidden_states layer count is too small: "
@@ -589,9 +596,13 @@ def feature_from_vllm_payload(
         output_hidden = aux_hidden
     selected_input_ids = request.input_ids.index_select(0, feature_positions).long()
     selected_loss_mask = request.loss_mask.index_select(0, feature_positions).float()
-    draft_position_ids = request.draft_position_ids.detach().cpu().long()
-    if filtered:
-        draft_position_ids = draft_position_ids[keep_mask]
+    if algorithm == "DSPINE":
+        # DSpine aligns the next-token labels inside its block objective.
+        draft_position_ids = request.position_ids.detach().cpu().long()[feature_positions]
+    else:
+        draft_position_ids = request.draft_position_ids.detach().cpu().long()
+        if filtered:
+            draft_position_ids = draft_position_ids[keep_mask]
 
     source_metadata = getattr(request, "source_metadata", None)
     if source_metadata is None:
@@ -695,7 +706,7 @@ class TargetFeatureReplayer:
             _config_value(self.replay_cfg, "strict_target_model_path", False)
         )
         self.algorithm = str(self.drafter_cfg.speculative_algorithm).upper()
-        if self.algorithm not in {"EAGLE3", "DFLASH", "DSPARK", "DSV4_DSPARK"}:
+        if self.algorithm not in {"EAGLE3", "DFLASH", "DSPINE", "DSPARK", "DSV4_DSPARK"}:
             raise ValueError(
                 f"Token replay does not support drafter algorithm {self.algorithm!r}"
             )
@@ -760,6 +771,10 @@ class TargetFeatureReplayer:
                 "Token replay could not resolve target auxiliary layer ids"
             )
         self.target_layer_ids = [int(layer_id) for layer_id in layer_ids]
+        self.vllm_aux_layer_ids = None
+        if self.algorithm == "DSPINE":
+            _, outputs = normalize_standalone_layer_ids(self.algorithm, layer_ids, None)
+            self.vllm_aux_layer_ids = list(outputs)
         self.hidden_layout = resolve_drafter_hidden_states_layout(
             self.algorithm, self.training_cfg
         )
@@ -1380,12 +1395,15 @@ class TargetFeatureReplayer:
         )
         if expected_prompt_ids != prompt_ids:
             raise ValueError("prompt_ids do not match replay feature window")
+        algorithm = getattr(self, "algorithm", sample.algorithm)
         return feature_from_vllm_payload(
             payload,
             sample,
             FeatureContract(
-                algorithm=getattr(self, "algorithm", sample.algorithm),
+                algorithm=algorithm,
                 target_layer_ids=list(self.target_layer_ids),
+                vllm_aux_hidden_state_layer_ids=getattr(self, "vllm_aux_layer_ids", None),
+                require_full_alignment=algorithm == "DSPINE",
                 hidden_states_layout=self.hidden_layout,
                 dtype=self.dtype,
                 target_model_id=self.model_path,

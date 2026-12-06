@@ -1228,6 +1228,7 @@ class DrafterBaseTrainer:
         return getattr(getattr(self, "backend", None), "model_type", None) in {
             "dflash",
             "dflash2",
+            "dspine",
             "dspark",
             "dsv4_dspark",
             "domino",
@@ -1254,7 +1255,7 @@ class DrafterBaseTrainer:
 
     def _block_drafter_metric_prefix(self) -> str:
         model_type = str(getattr(self.backend, "model_type", "dflash") or "dflash")
-        if model_type in {"dspark", "dsv4_dspark", "domino", "eagle3", "dflash2"}:
+        if model_type in {"dspark", "dsv4_dspark", "domino", "eagle3", "dflash2", "dspine"}:
             return model_type
         return "dflash"
 
@@ -2475,6 +2476,12 @@ class DrafterBaseTrainer:
             if stripped_name is not None:
                 stripped_state_dict[stripped_name] = tensor
 
+        if getattr(getattr(self, "backend", None), "model_type", None) == "dspine":
+            from verl_speco.models.dspine_checkpoint import dspine_runtime_state
+
+            draft, _ = self._get_pretrained_export_model()
+            state = dspine_runtime_state(stripped_state_dict, draft.dspine_runtime_shapes)
+            return {name: value.clone() for name, value in state.items()}
         return stripped_state_dict or full_state_dict
 
     def _is_checkpoint_leader(self) -> bool:
@@ -2493,6 +2500,8 @@ class DrafterBaseTrainer:
         # Save as HuggingFace-compatible PyTorch weights so SGLang and the
         # drafter trainer can load the checkpoint directory directly.
         save_kwargs: dict[str, Any] = {"safe_serialization": False}
+        if getattr(getattr(self, "backend", None), "model_type", None) == "dspine":
+            return {"safe_serialization": True}
         spec_model_path = self.config.rollout.drafter.model_path
         if not spec_model_path or not os.path.isdir(spec_model_path):
             return save_kwargs
@@ -2913,7 +2922,7 @@ class DrafterBaseTrainer:
                     {
                         "step": step,
                         "format": "pretrained_drafter_checkpoint",
-                        "serialization": "pytorch",
+                        "serialization": "safetensors" if save_kwargs.get("safe_serialization") else "pytorch",
                         "complete": not defer_completion,
                         "trainer_state": trainer_state,
                         "optimizer": optimizer_manifest,
@@ -5879,7 +5888,7 @@ class DrafterBaseTrainer:
             self.config.rollout.drafter.training.get("lk_temperature", 1.0) or 1.0
         )
         block_distribution_loss_enabled = (
-            self.backend.model_type in {"dspark", "dsv4_dspark", "dflash"}
+            self.backend.model_type in {"dspark", "dsv4_dspark", "dflash", "dspine"}
             and resolve_drafter_hidden_states_layout(
                 self.backend.model_type.upper(), self.config.rollout.drafter.training
             )
@@ -6597,7 +6606,7 @@ class DrafterBaseTrainer:
                 device=dev,
             )
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark", "dspine"}
             and target_last_hidden_state_chunks
         ):
             batch["target_last_hidden_states"] = target_last_hidden_states
@@ -6628,7 +6637,7 @@ class DrafterBaseTrainer:
             peagle_last_hidden_states = batch["last_hidden_states"]
             peagle_seq_lengths = batch["seq_lengths"]
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark", "dspine"}
             and "target_last_hidden_states" in batch
         ):
             target_last_hidden_states = batch["target_last_hidden_states"]
@@ -6675,7 +6684,7 @@ class DrafterBaseTrainer:
                                 target_logz, (0, pad_size), value=0.0
                             )
                 elif (
-                    self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+                    self.backend.model_type in {"dflash", "dspark", "dsv4_dspark", "dspine"}
                     and "target_last_hidden_states" in batch
                 ):
                     target_last_hidden_states = torch.nn.functional.pad(
@@ -6700,7 +6709,7 @@ class DrafterBaseTrainer:
                             target_logz, dim=1, padding=False
                         )
             elif (
-                self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+                self.backend.model_type in {"dflash", "dspark", "dsv4_dspark", "dspine"}
                 and "target_last_hidden_states" in batch
             ):
                 target_last_hidden_states = slice_input_tensor(
@@ -6737,7 +6746,7 @@ class DrafterBaseTrainer:
             batch["last_hidden_states"] = peagle_last_hidden_states
             batch["seq_lengths"] = peagle_seq_lengths
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark", "dspine"}
             and target_last_hidden_state_chunks
         ):
             batch["target_last_hidden_states"] = target_last_hidden_states
@@ -7891,6 +7900,8 @@ class DrafterBaseTrainer:
                     for key, value in batch.items()
                     if not key.startswith("_speco_")
                 }
+                if self.backend.model_type == "dspine":
+                    loss_batch["optimizer_step"] = self.optimizer_steps_total
                 loss_dict = self.backend.compute_loss(self.model, loss_batch, pad_size)
 
                 l_v = loss_dict["total_local_vloss"]

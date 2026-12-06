@@ -443,6 +443,7 @@ def _standalone_recipe(
         "dspark_",
         "dflash_",
         "dflash2_",
+        "dspine_",
         "eagle1_",
         "eagle3_",
         "domino_",
@@ -3918,7 +3919,7 @@ def _build_training_device_mesh(draft_config, world_size: int) -> DeviceMesh | N
 
 def _block_metric_prefix(trainer: DrafterBaseTrainer) -> str | None:
     model_type = str(getattr(getattr(trainer, "backend", None), "model_type", "") or "")
-    if model_type in {"dflash", "dspark", "eagle3", "dflash2", "dsv4_dspark"}:
+    if model_type in {"dflash", "dspark", "eagle3", "dflash2", "dsv4_dspark", "dspine"}:
         return model_type
     return None
 
@@ -3979,7 +3980,7 @@ def _standalone_step_metrics(
     }
     prefix = _block_metric_prefix(trainer)
     if prefix is not None:
-        anchor_offset = 1 if prefix in {"dflash", "dflash2"} else 0
+        anchor_offset = 1 if prefix in {"dflash", "dflash2", "dspine"} else 0
         losses = _position_metric_series(raw_metrics, prefix, "loss_per_position")
         accuracies = _position_metric_series(
             raw_metrics, prefix, "accuracy_per_position"
